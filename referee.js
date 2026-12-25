@@ -1023,7 +1023,7 @@ function unsentKeep(list) {
     line = document.createElement('p');
     line.id = 'padUnsent';
     line.className = 'pad__publish-state pad__publish-state--bad';
-    document.getElementById('padLiveState').after(line);
+    document.getElementById('padAnnounce').after(line);
   }
   line.hidden = !list.length;
   line.textContent = list.length
