@@ -1022,7 +1022,7 @@ function unsentKeep(list) {
   if (!line) {
     line = document.createElement('p');
     line.id = 'padUnsent';
-    line.className = 'pad__publish-state pad__publish-state--bad';
+    line.style.cssText = 'color:#C0392B;font-weight:700;margin:0 0 12px';
     document.getElementById('padAnnounce').after(line);
   }
   line.hidden = !list.length;
