@@ -31,6 +31,13 @@
     }
   ],
 
+  // The Board keeps live scores and match lists (see worker.js).
+  // Keep these lines even if USE_BOARD is switched off.
+  "durable_objects": {
+    "bindings": [{ "name": "BOARD", "class_name": "Board" }]
+  },
+  "migrations": [{ "tag": "board-1", "new_sqlite_classes": ["Board"] }],
+
   "observability": {
     "enabled": true
   }

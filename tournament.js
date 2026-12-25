@@ -717,8 +717,8 @@ function show() {
   else if (tab === 'entries') entriesPanel(box);
   else if (tab === 'referees') box.innerHTML = refereesPanel();
   else if (tab === 'feedback') box.innerHTML = feedbackPanel();
-  else if (tab === 'draws') { box.innerHTML = ''; drawsPanel(box); timer = setInterval(() => drawsPanel(box), 30000); }
-  else if (tab === 'matches') { box.innerHTML = ''; matchesPanel(box); timer = setInterval(() => matchesPanel(box), 15000); }
+  else if (tab === 'draws') { box.innerHTML = ''; drawsPanel(box); timer = setInterval(() => { if (!document.hidden) drawsPanel(box); }, 60000); }
+  else if (tab === 'matches') { box.innerHTML = ''; matchesPanel(box); timer = setInterval(() => { if (!document.hidden) matchesPanel(box); }, 30000); }
 }
 
 function fromHash() {
@@ -822,7 +822,7 @@ function openMatchPopup(sid, mid) {
     } catch { /* keep what is shown */ }
   }
   live();
-  mpTimer = setInterval(live, 4000);
+  mpTimer = setInterval(() => { if (!document.hidden) live(); }, 5000);
 }
 
 document.addEventListener('click', e => {

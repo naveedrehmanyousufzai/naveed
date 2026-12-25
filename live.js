@@ -5,7 +5,7 @@
    a card for each. Read-only: nothing here changes a score.
    ============================================================ */
 
-const POLL_MS = 5000;
+const POLL_MS = 10000;
 const STALE_MS = 15 * 60 * 1000;   // a match nobody has touched is not live
 
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => (
@@ -107,7 +107,9 @@ async function poll() {
 }
 
 poll();
-setInterval(poll, POLL_MS);
+/* A page nobody is looking at does not ask for scores. */
+setInterval(() => { if (!document.hidden) poll(); }, POLL_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 
 
 /* ---------- Today's matches, from the schedule ---------- */
@@ -145,7 +147,7 @@ async function loadSchedule() {
   } catch { /* leave it as it was */ }
 }
 loadSchedule();
-setInterval(loadSchedule, 30000);
+setInterval(() => { if (!document.hidden) loadSchedule(); }, 60000);
 
 
 /* ---------- Match details popup (time, court, referee from the schedule) ---------- */

@@ -1012,17 +1012,63 @@ function startScheduled(key) {
   window.scrollTo({ top: document.getElementById('padScore0').getBoundingClientRect().top + scrollY - 120, behavior: 'smooth' });
 }
 
+/* Results that did not reach the server wait on this device and are sent
+   again until they arrive. */
+const UNSENT_KEY = 'nr-unsent-results';
+const unsentLoad = () => { try { return JSON.parse(localStorage.getItem(UNSENT_KEY) || '[]'); } catch { return []; } };
+function unsentKeep(list) {
+  try { localStorage.setItem(UNSENT_KEY, JSON.stringify(list)); } catch { /* storage full or blocked */ }
+  let line = document.getElementById('padUnsent');
+  if (!line) {
+    line = document.createElement('p');
+    line.id = 'padUnsent';
+    line.className = 'pad__publish-state pad__publish-state--bad';
+    document.getElementById('padLiveState').after(line);
+  }
+  line.hidden = !list.length;
+  line.textContent = list.length
+    ? `${list.length} result${list.length === 1 ? '' : 's'} not sent yet. Keep this page open; it tries again by itself.` : '';
+}
+
+const sendResult = body => fetch('/api/result', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', 'x-admin-password': sessionStorage.getItem(PASS_KEY) || '' },
+  body: JSON.stringify(body)
+});
+const tryLater = res => res.status === 401 || res.status === 429 || res.status >= 500;
+
+let unsentBusy = false;
+async function unsentRetry() {
+  if (unsentBusy || !sessionStorage.getItem(PASS_KEY) || !unsentLoad().length) return;
+  unsentBusy = true;
+  try {
+    for (const r of unsentLoad()) {
+      /* If the organiser has entered the result by hand meanwhile, theirs stays. */
+      const now = await fetch('/api/schedule?id=' + encodeURIComponent(r.sid), { cache: 'no-store' });
+      if (!now.ok) break;
+      const m = ((await now.json())?.matches || []).find(x => x.id === r.id);
+      if (m && m.status !== 'done' && tryLater(await sendResult(r))) break;
+      unsentKeep(unsentLoad().filter(x => !(x.sid === r.sid && x.id === r.id)));
+      loadMine();
+    }
+  } catch { /* still offline */ }
+  unsentBusy = false;
+}
+setInterval(unsentRetry, 15000);
+window.addEventListener('online', unsentRetry);
+
 /* Tell the server this match is live / finished, so the schedule and the
    draw update and the winner moves on to the next round. */
 async function padReport(body) {
   if (!pad.matchId || !pad.schedId || !sessionStorage.getItem(PASS_KEY)) return;
+  const report = { sid: pad.schedId, id: pad.matchId, ...body };
   try {
-    await fetch('/api/result', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-admin-password': sessionStorage.getItem(PASS_KEY) },
-      body: JSON.stringify({ sid: pad.schedId, id: pad.matchId, ...body })
-    });
+    const res = await sendResult(report);
+    if (!tryLater(res)) return;
   } catch (err) { console.warn('Could not report the result:', err); }
+  if (report.status === 'done') {
+    unsentKeep(unsentLoad().filter(x => !(x.sid === report.sid && x.id === report.id)).concat(report));
+  }
 }
 const padReportLive = () => padReport({ status: 'live', started: pad.started });
 async function padReportResult(winner) {
@@ -1048,6 +1094,8 @@ function showPad() {
   padSetLive(true);
   padPublish();
   loadMine();
+  unsentKeep(unsentLoad());
+  unsentRetry();
 }
 
 async function tryLogin(pw) {

@@ -136,7 +136,8 @@ async function pollLive() {
 /* ---------- Start ---------- */
 (async function () {
   pollLive();
-  setInterval(pollLive, 8000);
+  setInterval(() => { if (!document.hidden) pollLive(); }, 15000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollLive(); });
 
   try {
     const list = await NR.tournaments();

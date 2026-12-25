@@ -785,26 +785,233 @@ function verifyRoute(request, env) {
   return json(JSON.stringify(out));
 }
 
+/* ============================================================
+   BOARD — keeps live scores and match lists in one place
+
+   Cloudflare's free storage (KV) allows 1,000 "list" requests and
+   1,000 saves a day. Every refresh of a live page used one list and
+   nearly every point used one save, so a busy day ran out and live
+   scores stopped until midnight UTC.
+
+   The Board is one small server object that every portal request for
+   tournament data goes through:
+     - live scores stay in the Board and never touch KV;
+     - tournaments, entries, draws and schedules are still saved in KV
+       as before, and the Board remembers them so they are read once;
+     - changes are made one after another, so two matches that finish
+       at the same moment cannot overwrite each other.
+
+   To go back to the old way, set USE_BOARD to false. Keep the class
+   and its lines in wrangler.jsonc.
+   ============================================================ */
+const USE_BOARD = true;
+const BOARD_PATHS = new Set(["/api/live", "/api/draw", "/api/schedule", "/api/result",
+  "/api/entries", "/api/tournaments", "/api/feedback"]);
+const REMEMBER_MS = 5 * 60 * 1000;       // read KV again after this long
+const RELIST_MS = 60 * 60 * 1000;        // look for documents added elsewhere
+const SAME_KEY_MS = 1100;                // KV takes one save a second for each key
+const FEEDBACK_PER_HOUR = 20;            // from one address (a venue shares one)
+const FEEDBACK_PER_DAY = 150;            // from everybody together
+
+export class Board {
+  constructor(state, env) {
+    this.store = state.storage;
+    this.env = env;
+    this.kv = env.DRAW_KV;
+    this.live = new Map();               // key -> {v, exp}
+    this.docs = new Map();               // key -> {v, at}
+    this.reading = new Map();            // key -> a read already on its way
+    this.index = {};                     // prefix -> {names:Set, at}
+    this.saved = new Map();              // key -> time of the last save
+    this.senders = new Map();            // address -> times feedback was sent
+    this.queue = Promise.resolve();
+    state.blockConcurrencyWhile(async () => {
+      this.live = await this.store.list({ prefix: LIVE_PREFIX });
+    });
+    const memory = {
+      get: k => this.get(k),
+      put: (k, v, o) => this.put(k, v, o),
+      delete: k => this.remove(k),
+      list: o => this.list(o),
+    };
+    this.boardEnv = {
+      DRAW_KV: this.kv && memory,
+      DRAW_ADMIN_PASSWORD: env.DRAW_ADMIN_PASSWORD,
+      REFEREE_LOGINS: env.REFEREE_LOGINS,
+      ASSETS: env.ASSETS,
+    };
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (request.method === "GET" || request.method === "OPTIONS") return route(path, request, this.boardEnv);
+
+    /* Changes wait for the one before. */
+    const turn = this.queue.then(async () => {
+      if (path === "/api/feedback" && request.method === "POST" && !(await this.mayWrite(request))) {
+        return fail("Too many messages right now. Please try again later.", 429);
+      }
+      return route(path, request, this.boardEnv);
+    });
+    this.queue = turn.catch(() => {});
+    return turn;
+  }
+
+  async get(key) {
+    if (key.startsWith(LIVE_PREFIX)) {
+      const e = this.live.get(key);
+      if (!e) return null;
+      if (e.exp > Date.now()) return e.v;
+      await this.remove(key);
+      return null;
+    }
+    const known = this.docs.get(key);
+    if (known && Date.now() - known.at < REMEMBER_MS) return known.v;
+    if (!this.reading.has(key)) {
+      this.reading.set(key, this.kv.get(key).then(v => {
+        /* A save made while this read was on its way is newer. */
+        if (this.docs.get(key) === known) this.docs.set(key, { v, at: Date.now() });
+        return this.docs.get(key)?.v ?? null;
+      }).catch(err => {
+        if (known) return known.v;           // storage is busy: the last known copy
+        throw err;
+      }).finally(() => this.reading.delete(key)));
+    }
+    return this.reading.get(key);
+  }
+
+  async put(key, value, options) {
+    if (key.startsWith(LIVE_PREFIX)) {
+      const e = { v: value, exp: Date.now() + (options?.expirationTtl || LIVE_TTL_SECONDS) * 1000 };
+      this.live.set(key, e);
+      await this.store.put(key, e);
+      return;
+    }
+    await this.slow(key, () => this.kv.put(key, value, options));
+    this.docs.set(key, { v: value, at: Date.now() });
+    const p = [DRAW_PREFIX, SCHED_PREFIX].find(x => key.startsWith(x));
+    if (p) {
+      const idx = await this.names(p);
+      if (!idx.has(key)) { idx.add(key); await this.keepIndex(p); }
+    }
+  }
+
+  async remove(key) {
+    if (key.startsWith(LIVE_PREFIX)) {
+      this.live.delete(key);
+      await this.store.delete(key);
+      return;
+    }
+    await this.slow(key, () => this.kv.delete(key));
+    this.docs.set(key, { v: null, at: Date.now() });
+    const p = [DRAW_PREFIX, SCHED_PREFIX].find(x => key.startsWith(x));
+    if (p && (await this.names(p)).delete(key)) await this.keepIndex(p);
+  }
+
+  async list({ prefix, limit, cursor } = {}) {
+    if (prefix.startsWith(LIVE_PREFIX)) {
+      const now = Date.now();
+      return { keys: [...this.live].filter(([k, e]) => k.startsWith(prefix) && e.exp > now).map(([name]) => ({ name })), list_complete: true };
+    }
+    const p = [DRAW_PREFIX, SCHED_PREFIX].find(x => prefix.startsWith(x));
+    if (!p) return this.kv.list({ prefix, limit, cursor });
+    const names = [...await this.names(p)].filter(k => k.startsWith(prefix)).sort();
+    return { keys: names.map(name => ({ name })), list_complete: true };
+  }
+
+  /* The names of all draws or schedules. KV is asked at most once an hour;
+     a name whose document is gone is simply skipped by the reader. */
+  async names(prefix) {
+    let idx = this.index[prefix];
+    if (!idx) {
+      const kept = await this.store.get("names:" + prefix);
+      idx = this.index[prefix] ||= { names: new Set(kept?.names || []), at: kept?.at || 0 };
+    }
+    if (Date.now() - idx.at > RELIST_MS) {
+      const before = idx.at;
+      idx.at = Date.now();
+      try {
+        let cursor;
+        do {
+          const l = await this.kv.list({ prefix, cursor });
+          for (const k of l.keys) {
+            const d = this.docs.get(k.name);
+            if (!(d && d.v === null)) idx.names.add(k.name);
+          }
+          cursor = l.list_complete ? undefined : l.cursor;
+        } while (cursor);
+        await this.keepIndex(prefix);
+      } catch (err) {
+        if (!before) { idx.at = 0; throw err; }      // nothing known yet: say so
+      }
+    }
+    return idx.names;
+  }
+
+  keepIndex(prefix) {
+    const idx = this.index[prefix];
+    return this.store.put("names:" + prefix, { names: [...idx.names], at: idx.at });
+  }
+
+  async slow(key, save) {
+    const wait = (this.saved.get(key) || 0) + SAME_KEY_MS - Date.now();
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    try { await save(); }
+    catch {
+      await new Promise(r => setTimeout(r, SAME_KEY_MS));
+      await save();
+    }
+    this.saved.set(key, Date.now());
+  }
+
+  /* Anyone may send feedback, so it must not use up the day's saves. */
+  async mayWrite(request) {
+    const now = Date.now(), day = new Date(now).toISOString().slice(0, 10);
+    const from = request.headers.get("CF-Connecting-IP") || "";
+    const mine = (this.senders.get(from) || []).filter(t => now - t < 3600000);
+    const today = await this.store.get("feedback-day");
+    const count = today?.day === day ? today.count : 0;
+    if (mine.length >= FEEDBACK_PER_HOUR || count >= FEEDBACK_PER_DAY) return false;
+    if (this.senders.size > 1000) this.senders.clear();
+    this.senders.set(from, [...mine, now]);
+    await this.store.put("feedback-day", { day, count: count + 1 });
+    return true;
+  }
+}
+
+function route(path, request, env) {
+  if (path === "/api/verify") return verifyRoute(request, env);
+  if (path === "/api/draw")   return drawRoute(request, env);
+  if (path === "/api/live")   return liveRoute(request, env);
+  if (path === "/api/schedule") return scheduleRoute(request, env);
+  if (path === "/api/result") return resultRoute(request, env);
+  if (path === "/api/feedback") return feedbackRoute(request, env);
+  if (path === "/api/entries") return entriesRoute(request, env);
+  if (path === "/api/results") return resultsRoute(request, env);
+  if (path === "/api/tournaments") return tournamentsRoute(request, env);
+  if (path === "/api/rankings") return rankingsRoute(request, env);
+  if (path === "/api/rankpoints") return rankpointsRoute(request, env);
+  if (path === "/api/sheet") return sheetRoute(request, env);
+  if (path === "/api/scoresheets") return scoresheetsRoute(request, env);
+  if (path === "/api/respic") return respicRoute(request, env);
+  return null;
+}
+
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
 
-    if (path === "/api/verify") return verifyRoute(request, env);
-    if (path === "/api/draw")   return drawRoute(request, env);
-    if (path === "/api/live")   return liveRoute(request, env);
-    if (path === "/api/schedule") return scheduleRoute(request, env);
-    if (path === "/api/result") return resultRoute(request, env);
-    if (path === "/api/feedback") return feedbackRoute(request, env);
-    if (path === "/api/entries") return entriesRoute(request, env);
-    if (path === "/api/results") return resultsRoute(request, env);
-    if (path === "/api/tournaments") return tournamentsRoute(request, env);
-    if (path === "/api/rankings") return rankingsRoute(request, env);
-    if (path === "/api/rankpoints") return rankpointsRoute(request, env);
-    if (path === "/api/sheet") return sheetRoute(request, env);
-    if (path === "/api/scoresheets") return scoresheetsRoute(request, env);
-    if (path === "/api/respic") return respicRoute(request, env);
+    if (USE_BOARD && env.BOARD && BOARD_PATHS.has(path)) {
+      const again = request.clone();
+      try {
+        return await env.BOARD.get(env.BOARD.idFromName("portal")).fetch(request);
+      } catch (err) {
+        console.error("Board not reachable, using the storage directly:", err);
+        return route(path, again, env);
+      }
+    }
 
     /* Not an API address — serve the ordinary file for it. */
-    return env.ASSETS.fetch(request);
+    return route(path, request, env) || env.ASSETS.fetch(request);
   },
 };
